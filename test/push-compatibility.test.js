@@ -16,8 +16,8 @@ class FakeD1Database {
     }
 
     async run(query) {
-        if (query.includes('SELECT `token` FROM `devices`')) {
-            return { results: [{ token: 'test-device-token' }] }
+        if (query.includes('SELECT `token`') && query.includes('FROM `devices`')) {
+            return { results: [{ token: 'test-device-token', device_type: 'ios' }] }
         }
 
         if (query.includes('SELECT `token`, `time` FROM `authorization`')) {
@@ -97,6 +97,70 @@ test('GET /ping remains compatible with the client health check', async () => {
     assert.equal(body.code, 200)
     assert.equal(body.message, 'pong')
     assert.equal(typeof body.timestamp, 'number')
+})
+
+test('OPTIONS preflight returns 204 CORS headers without sending a push', async () => {
+    const originalFetch = globalThis.fetch
+    let apnsCalled = false
+    globalThis.fetch = async () => {
+        apnsCalled = true
+        return new Response(null, { status: 200 })
+    }
+
+    try {
+        const { context } = createWorkerContext()
+        const response = await worker.fetch(new Request('https://worker.example/test-device-key', {
+            method: 'OPTIONS',
+            headers: {
+                Origin: 'https://studio-dsh.vantiszh.com',
+                'Access-Control-Request-Method': 'POST',
+                'Access-Control-Request-Headers': 'content-type',
+            },
+        }), {
+            database: new FakeD1Database(),
+            ALLOW_NEW_DEVICE: 'false',
+            ALLOW_QUERY_NUMS: 'false',
+            ROOT_PATH: '/',
+        }, context)
+
+        assert.equal(response.status, 204)
+        assert.equal(response.headers.get('access-control-allow-origin'), '*')
+        assert.match(response.headers.get('access-control-allow-methods') || '', /POST/)
+        assert.match(response.headers.get('access-control-allow-headers') || '', /Content-Type/i)
+        assert.equal(apnsCalled, false)
+    } finally {
+        globalThis.fetch = originalFetch
+    }
+})
+
+test('normal responses carry the CORS origin header', async () => {
+    const { context, settle } = createWorkerContext()
+    const response = await worker.fetch(new Request('https://worker.example/ping'), {
+        database: new FakeD1Database(),
+        ALLOW_NEW_DEVICE: 'false',
+        ALLOW_QUERY_NUMS: 'false',
+        ROOT_PATH: '/',
+    }, context)
+
+    await settle()
+
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('access-control-allow-origin'), '*')
+})
+
+test('unsupported methods on push routes are rejected', async () => {
+    const { context } = createWorkerContext()
+    const response = await worker.fetch(new Request('https://worker.example/test-device-key', {
+        method: 'PUT',
+    }), {
+        database: new FakeD1Database(),
+        ALLOW_NEW_DEVICE: 'false',
+        ALLOW_QUERY_NUMS: 'false',
+        ROOT_PATH: '/',
+    }, context)
+
+    assert.equal(response.status, 405)
+    assert.equal(response.headers.get('allow'), 'GET, HEAD, POST')
 })
 
 test('POST /push preserves the current client contract in the APNs payload', async () => {
